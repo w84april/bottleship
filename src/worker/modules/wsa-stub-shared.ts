@@ -3,6 +3,7 @@
  */
 
 import { Mem } from "../core/memory/mem-accessor";
+import { Logger, LogCategory } from "../core/logger";
 import { Marshaler } from "../core/memory/marshaler";
 import { ThunkImplementation } from "../core/thunking/thunk-dispatcher";
 import { Process } from "../core/process";
@@ -169,10 +170,15 @@ export interface DnsStubs {
  */
 export function createDnsStubs(process: Process, setLastError: (code: number) => void): DnsStubs {
     let hostentAddr = 0;
+    let hNameAddrCached = 0;
     let inetNtoaBufAddr = 0;
-
     const ensureLoopbackHostent = (): number => {
-        if (hostentAddr) return hostentAddr;
+        // Self-validating cache: a bundle reload reuses this worker (module state survives)
+        // while the guest address space is re-initialized, so a cached pointer can name
+        // now-zeroed memory. The first word of the hostent is the h_name pointer this
+        // builder wrote; if it is no longer there, rebuild.
+        if (hostentAddr && Mem.readUint32(hostentAddr) === hNameAddrCached) return hostentAddr;
+        hostentAddr = 0;
 
         // hostent:
         //  +0 h_name      (char*)
@@ -210,6 +216,7 @@ export function createDnsStubs(process: Process, setLastError: (code: number) =>
         }
 
         hostentAddr = hEntAddr >>> 0;
+        hNameAddrCached = hNameAddr >>> 0;
         return hostentAddr;
     };
 

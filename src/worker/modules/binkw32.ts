@@ -1836,7 +1836,21 @@ export class BinkW32 implements IModule {
         this.exports["_BinkWait@4"] = (_ctx, _mem, args) => {
             const bink = args[0];
             const s = this.sessions.get(bink);
-            if (!s || s.paused || s.eof) return 0;
+            if (!s || s.paused) return 0;
+            // A FINISHED stream still answers the frame clock. Decoder loops are written
+            // as `while (BinkWait(h) == 0) { DoFrame; NextFrame; … }` and only that
+            // "not ready" lets the loop return control to the movie controller (THUG2's
+            // T3 spins forever and its main thread waits forever otherwise). Pacing an
+            // EOF session at the header fps reproduces hardware: the movie loops, the
+            // controller observes FrameNum==Frames at its own pace, then closes.
+            if (s.eof) {
+                if (s.fps <= 0) return 0;
+                if (s.lastFrameMs <= 0) { s.lastFrameMs = performance.now(); return 0; }
+                const eofElapsed = performance.now() - s.lastFrameMs;
+                if (eofElapsed < 1000 / s.fps - 2) return 1;
+                s.lastFrameMs = performance.now();
+                return 0;
+            }
 
             // First frame or unknown fps — ready immediately
             if (s.lastFrameMs <= 0 || s.fps <= 0) return 0;
