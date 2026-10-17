@@ -2645,12 +2645,21 @@ export default function App() {
           }
         }
 
+        // A game (re)boot clears the guest's input buffer, and this loop publishes only
+        // on change — so a pad that was connected before the reset never reappears on
+        // its own. Games enumerate gamepads once, early in boot, so a connected pad the
+        // guest buffer forgot is a pad the game will never see (until some button/axis
+        // change happens to republish it). Our hardware view is authoritative for real
+        // pads: when it says connected but the guest buffer disagrees, republish now.
+        // One-directional on purpose — the harness' padPlug drives the same slot from
+        // the worker side and must not be fought by a host that sees no pad.
         const changed = connected !== lastGamepadConnected ||
           buttonsMask !== lastGamepadButtons ||
           axes[0] !== lastGamepadAxes[0] ||
           axes[1] !== lastGamepadAxes[1] ||
           axes[2] !== lastGamepadAxes[2] ||
-          axes[3] !== lastGamepadAxes[3];
+          axes[3] !== lastGamepadAxes[3] ||
+          (connected === 1 && Atomics.load(inputView, INPUT_INDEX.gamepadConnected) !== 1);
 
         if (changed) {
           inputDevice.publishPad({
