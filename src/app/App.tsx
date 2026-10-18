@@ -2009,6 +2009,18 @@ export default function App() {
           event.stopPropagation();
         }
       }
+      // While the guest runs, keys the game owns must not run browser defaults: with the
+      // canvas unfocusable, the last-clicked UI button stays focused and Space would
+      // re-activate it (toggling Pause, confirming dialogs) or scroll a settings panel —
+      // reading as "Space does nothing in game". Host text inputs keep native behavior.
+      if (!isPausedRef.current && state === 1) {
+        const target = event.target as HTMLElement | null;
+        const editing = !!target && (target.isContentEditable ||
+          target.tagName === "INPUT" || target.tagName === "TEXTAREA" || target.tagName === "SELECT");
+        if (!editing && (event.code === "Space" || event.code.startsWith("Arrow"))) {
+          event.preventDefault();
+        }
+      }
 
       if (!isPausedRef.current && state === 1) {
         void audioEngine?.resume();

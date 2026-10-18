@@ -913,6 +913,24 @@ export class BinkW32 implements IModule {
             return null;
         }
     }
+    /**
+     * Does this BinkOpen target a movie file? skipVideo is an intro-skip feature: it
+     * applies to files that live in a movies directory. Anything else — THUG2's
+     * Bink-streamed music under Data/streams — must decode for real or its audio
+     * never plays. Unresolvable paths keep the historical skip (a missing movie file
+     * already fails the open honestly inside openSkippedBink).
+     */
+    private openLooksLikeMovie(mem: Uint8Array, namePtr: number, flags: number): boolean {
+        let path: string | null = null;
+        if (flags & 0x00800000) {
+            const wrapper = System.getInstance().resourceProvider.getFileHandle(namePtr);
+            path = wrapper?.vfsHandle?.path ?? null;
+        } else if (namePtr) {
+            path = this.readCString(mem, namePtr);
+        }
+        if (!path) return true;
+        return /(^|[\\/])movies([\\/]|$)/i.test(path);
+    }
 
     /**
      * skipVideo's BinkOpen: a real, already-finished stream.
@@ -1266,7 +1284,12 @@ export class BinkW32 implements IModule {
             // skipVideo must preserve the successful-open contract: a NULL HBINK would route
             // the guest through an error path, while an already-complete stream lets normal
             // completion handling run without exposing a decodable video frame.
-            if (EmulatorConfig.getInstance().skipVideo) {
+            // It must only ever apply to MOVIES. Titles stream their music through Bink
+            // audio too (THUG2 plays Data/streams/*.bik with BinkSetVideoOnOff(h,0)) —
+            // handing those an already-finished stream means the soundtrack never decodes
+            // a single frame. Resolve the path (or the handle's file) and skip only
+            // movie-shaped opens; everything else decodes for real.
+            if (EmulatorConfig.getInstance().skipVideo && this.openLooksLikeMovie(mem, namePtr, flags)) {
                 return await this.openSkippedBink(mem, namePtr, flags);
             }
 
