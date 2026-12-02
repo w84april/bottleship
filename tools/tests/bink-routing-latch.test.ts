@@ -75,6 +75,7 @@ describe("app-uploads-its-own-frames latch", () => {
 describe("BinkWait pacing rebase", () => {
     const stale = (): BinkPacingState => ({
         audioBaselineMs: 120,
+        audioBaselineFrame: 0,
         frameDecodeCount: 900,
         lastPlayCursor: 65536,
         audioWrapCount: 7,
@@ -86,6 +87,7 @@ describe("BinkWait pacing rebase", () => {
         rebaseBinkPacing(s);
         expect(s).toEqual({
             audioBaselineMs: -1,
+            audioBaselineFrame: 0,
             frameDecodeCount: 0,
             lastPlayCursor: 0,
             audioWrapCount: 0,

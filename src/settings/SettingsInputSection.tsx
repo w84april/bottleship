@@ -2,6 +2,7 @@ import React from "react";
 import type { UiSettings } from "../ui-settings";
 import type { SettingsDrawerProps } from "./types";
 import GamepadSandbox from "./GamepadSandbox";
+import HardwareBindings from "./HardwareBindings";
 import { SettingsRow, SettingsSection } from "./SettingsRow";
 import { SectionHeading, Hint } from "../ui";
 
@@ -12,6 +13,7 @@ export default function SettingsInputSection({
 }: SettingsDrawerProps & { active?: boolean }): React.ReactElement {
   return (
     <SettingsSection>
+      {active && <HardwareBindings settings={uiSettings} onChange={onUiChange} />}
       <SectionHeading>Mouse</SectionHeading>
       <Hint style={{ marginTop: 4, marginBottom: 8 }}>
         Relative-look games capture the pointer when you click the canvas; press <code>Esc</code> to release.

@@ -1,7 +1,7 @@
 import { IModule } from "../../core/module";
 import type { HleDispatcher, FastPathImplementation } from '../../core/thunking/thunk-dispatcher';
 import { Process } from "../../core/process";
-import { ThunkImplementation } from "../../core/thunking/thunk-dispatcher";
+import { ThunkImplementation, ThunkResult, X86Context } from "../../core/thunking/thunk-dispatcher";
 import { Logger, LogCategory } from "../../core/logger";
 import { System } from "../../core/system";
 import { createVTablesFromDescriptor, VTableInfo } from "../../api/adapters/module-adapter";
@@ -69,20 +69,24 @@ const DIAF_OFS_NUMACTIONS = 12;
 const DIAF_OFS_RGOACTION = 16;
 
 // DirectInput device types
-// For DI8: DI8DEVTYPE_* (0x11-0x15)
-// For DI5: DIDEVTYPE_* (1-4) - Re-Volt uses DI5 (version 0x500)
+// SDK values: https://github.com/microsoft/win32metadata/blob/main/generation/WinSDK/RecompiledIdlHeaders/um/dinput.h
 const DIDEVTYPE_DEVICE = 1;
 const DIDEVTYPE_MOUSE = 2;
 const DIDEVTYPE_KEYBOARD = 3;
 const DIDEVTYPE_JOYSTICK = 4;
 const DIDEVTYPE_GAMEPAD = 5;  // DI5 doesn't have gamepad, but define for safety
 
-// DI8 device types (for future games)
+// Device TYPES differ from the small DI8DEVCLASS_* enumeration filters.
 const DI8DEVTYPE_DEVICE = 0x11;
 const DI8DEVTYPE_MOUSE = 0x12;
 const DI8DEVTYPE_KEYBOARD = 0x13;
 const DI8DEVTYPE_JOYSTICK = 0x14;
 const DI8DEVTYPE_GAMEPAD = 0x15;
+// dwDevType as a real Windows box reports it in DIDEVICEINSTANCE: class byte in the low
+// byte, subtype in bits 8-15 (standard PS/2 keyboard, traditional mouse, standard joystick).
+const DI8DEVTYPE_KEYBOARD_PCENH = 0x0413;
+const DI8DEVTYPE_MOUSE_TRADITIONAL = 0x0212;
+const DI8DEVTYPE_JOYSTICK_STANDARD = 0x0214;
 
 // DIEDFL_* flags (EnumDevices filter flags)
 const DIEDFL_ALLDEVICES = 0x00000000;
@@ -360,6 +364,24 @@ export function deviceTypeConstant(deviceType: string, di8: boolean): number {
     }
 }
 
+/** EnumDevices accepts a DI8 device class OR a concrete device type. */
+export function deviceMatchesFilter(filter: number, legacyType: number, di8Type: number, di8: boolean): boolean {
+    if (filter === 0) return true;
+    if (!di8) return (filter & 0xff) === legacyType;
+    if (filter === 1) return di8Type === DI8DEVTYPE_DEVICE;
+    if (filter === 2) return di8Type === DI8DEVTYPE_MOUSE || di8Type === 0x1a;
+    if (filter === 3) return di8Type === DI8DEVTYPE_KEYBOARD;
+    if (filter === 4) return di8Type >= DI8DEVTYPE_JOYSTICK && di8Type <= 0x18;
+    return (filter & 0xff) === di8Type;
+}
+
+/** Browser axes are signed; DirectInput defaults to 0..65535 or an application-set range. */
+const DEFAULT_JOYSTICK_RANGE: readonly [number, number] = [0, 65535];
+export function scaleJoystickAxis(value: number, range: readonly [number, number] = DEFAULT_JOYSTICK_RANGE): number {
+    const normalized = Math.max(-1, Math.min(1, value / 32767));
+    return Math.round(range[0] + (normalized + 1) * 0.5 * (range[1] - range[0]));
+}
+
 /** Every live device object, for the harness `dinputState` readout. */
 // @participant(dinput)
 const liveDInputDevices = new Set<DirectInputDeviceObject>();
@@ -483,6 +505,7 @@ export interface SavedInputDevice {
     dataFormat: DeviceKind;
     isDI8: boolean;
     dataSize: number;
+    axisRanges?: Array<[number, readonly [number, number]]>;
     acquired: boolean;
     inputLost: boolean;
     exclusive: boolean;
@@ -504,11 +527,11 @@ export interface DInputSavestate {
 export const SAVED_INPUT_DEVICE_KEYS = stateKeys<SavedInputDevice>({
     base: true, deviceType: true, dataFormat: true, isDI8: true, dataSize: true, acquired: true, inputLost: true,
     exclusive: true, lastMouseX: true, lastMouseY: true, notifyEvent: true, isActionMapped: true, actionMap: true,
-    actionMapGuid: true, seq: true, mousePollPrevButtons: true,
+    actionMapGuid: true, seq: true, mousePollPrevButtons: true, axisRanges: true,
 });
 
 export const DINPUT_DEVICE_FIELDS = {
-    _deviceType: 'save', dataFormat: 'save', isDI8: 'save', dataSize: 'save', acquired: 'save', inputLost: 'save', exclusive: 'save',
+    _deviceType: 'save', dataFormat: 'save', isDI8: 'save', dataSize: 'save', axisRanges: 'save', acquired: 'save', inputLost: 'save', exclusive: 'save',
     lastMouseX: 'save', lastMouseY: 'save', lastDInputAccumX: 'derive', lastDInputAccumY: 'derive', mouseInitialized: 'derive',
     notifyEvent: 'save', isActionMapped: 'save', actionMap: 'save', actionMapGuid: 'save', seq: 'save', mousePollPrevButtons: 'save',
     actionDataPending: 'transient', actionDataOverflowed: 'transient', mouseLatchEpoch: 'derive',
@@ -538,6 +561,7 @@ export class DirectInputDeviceObject extends BaseComObject {
      */
     public isDI8 = false;
     public dataSize = 0;
+    public axisRanges = new Map<number, readonly [number, number]>();
     public acquired = false;
     /** Set when the pad was unplugged while acquired; cleared by Acquire. */
     public inputLost = false;
@@ -574,6 +598,7 @@ export class DirectInputDeviceObject extends BaseComObject {
             lastMouseX: o.lastMouseX, lastMouseY: o.lastMouseY, notifyEvent: o.notifyEvent,
             isActionMapped: o.isActionMapped, actionMap: structuredClone(o.actionMap), actionMapGuid: o.actionMapGuid,
             seq: o.seq, mousePollPrevButtons: o.mousePollPrevButtons,
+            axisRanges: [...o.axisRanges],
         };
     }
 
@@ -583,6 +608,7 @@ export class DirectInputDeviceObject extends BaseComObject {
         o.dataFormat = d.dataFormat;
         o.isDI8 = d.isDI8;
         o.dataSize = d.dataSize;
+        o.axisRanges = new Map(d.axisRanges ?? []);
         o.acquired = d.acquired;
         o.inputLost = d.inputLost;
         o.exclusive = d.exclusive;
@@ -640,7 +666,7 @@ export class DInput implements IModule {
             restore: (d: SavedInputDevice) => DirectInputDeviceObject.restoreObject(d),
         });
         return savestateParticipants.add({
-            id: 'dinput', version: 1, order: 62, covers: ['dinput', 'dinput8'],
+            id: 'dinput', version: 2, order: 62, covers: ['dinput', 'dinput8'],
             schema: {
                 module: DINPUT_FIELDS, deviceFields: DINPUT_DEVICE_FIELDS, device: SAVED_INPUT_DEVICE_KEYS,
                 state: stateKeys<DInputSavestate>({ savedActionMaps: true, input: true }),
@@ -890,29 +916,33 @@ export class DInput implements IModule {
             return attached ? DI_OK : DI_NOTATTACHED;
         };
 
-        // Custom implementation for IDirectInputA_EnumDevices with proper callback invocation
-        this.exports["IDirectInputA_EnumDevices"] = (ctx, mem, args) => {
+        // Shared EnumDevices body for every IDirectInput generation. `di8` selects which
+        // dwDevType encoding the enumerated DIDEVICEINSTANCE carries: IDirectInput8 reports
+        // DI8DEVTYPE_* class bytes (a DI8 app switching on them, e.g. THUG2, drops every
+        // device otherwise), dinput<=7 reports the legacy DIDEVTYPE_* values (Re-Volt).
+        const enumDevicesImpl = (ctx: X86Context, mem: Uint8Array, args: number[], di8: boolean): number | ThunkResult => {
+            const apiName = di8 ? "IDirectInput8_EnumDevices" : "IDirectInputA_EnumDevices";
             const thisPtr = args[0];
             const dwDevType = args[1];  // Device type filter (0 = all)
-            const lpCallback = args[2]; // LPDIENUMDEVICESCALLBACKA
+            const lpCallback = args[2]; // LPDIENUMDEVICESCALLBACK
             const pvRef = args[3];      // User context
             const dwFlags = args[4];    // DIEDFL_* flags
 
             const freshMem = this.getMemory();
             const view = new DataView(freshMem.buffer, freshMem.byteOffset, freshMem.byteLength);
             const retAddr = view.getUint32(ctx.esp, true);
-            Logger.log(LogCategory.SYSTEM, `IDirectInputA_EnumDevices called: this=0x${thisPtr.toString(16)}, dwDevType=0x${dwDevType.toString(16)}, lpCallback=0x${lpCallback.toString(16)}, pvRef=0x${pvRef.toString(16)}, dwFlags=0x${dwFlags.toString(16)}, ret=0x${retAddr.toString(16)}`);
+            Logger.log(LogCategory.SYSTEM, `${apiName} called: this=0x${thisPtr.toString(16)}, dwDevType=0x${dwDevType.toString(16)}, lpCallback=0x${lpCallback.toString(16)}, pvRef=0x${pvRef.toString(16)}, dwFlags=0x${dwFlags.toString(16)}, ret=0x${retAddr.toString(16)}`);
 
             if (!lpCallback) {
-                Logger.warn(LogCategory.SYSTEM, 'IDirectInputA_EnumDevices: NULL callback');
+                Logger.warn(LogCategory.SYSTEM, `${apiName}: NULL callback`);
                 return DI_OK; // Still success, just no enumeration
             }
 
             // Build list of devices to enumerate based on filter
             // dwDevType can be:
             //   0 = enumerate all devices
-            //   DI5: DIDEVTYPE_KEYBOARD (3), DIDEVTYPE_MOUSE (2), DIDEVTYPE_JOYSTICK (4)
-            //   DI8: DI8DEVTYPE_KEYBOARD (0x13), DI8DEVTYPE_MOUSE (0x12), etc.
+            //   DI5 callers filter/parse DIDEVTYPE_* (keyboard 3, mouse 2, joystick 4)
+            //   DI8 callers may use DI8DEVCLASS_* (0..4) or DI8DEVTYPE_* (0x11+).
             const devices: Array<{
                 devType: number;
                 instanceName: string;
@@ -921,17 +951,17 @@ export class DInput implements IModule {
                 guidProduct: number[];   // 16 bytes
             }> = [];
 
-            // Helper to check if a device type matches the filter
-            // Handles both DI5 and DI8 device type values
-            const matchesFilter = (di5Type: number, di8Type: number): boolean => {
-                if (dwDevType === 0) return true; // All devices
-                return dwDevType === di5Type || dwDevType === di8Type;
-            };
+            const matchesFilter = (di5Type: number, di8Type: number): boolean =>
+                deviceMatchesFilter(dwDevType, di5Type, di8Type, di8);
+
+            // dwDevType written into DIDEVICEINSTANCE: DI8 callers get class+subtype exactly
+            // like a real Windows box; DI5 callers keep the legacy constants (Re-Volt).
+            const instanceDevType = (di8Type: number, di5Type: number): number => di8 ? di8Type : di5Type;
 
             // Add keyboard if requested
             if (matchesFilter(DIDEVTYPE_KEYBOARD, DI8DEVTYPE_KEYBOARD)) {
                 devices.push({
-                    devType: DIDEVTYPE_KEYBOARD, // Use DI5 type for Re-Volt
+                    devType: instanceDevType(DI8DEVTYPE_KEYBOARD_PCENH, DIDEVTYPE_KEYBOARD),
                     instanceName: "Keyboard",
                     productName: "Standard 101/102-Key or Microsoft Natural PS/2 Keyboard",
                     // GUID_SysKeyboard: 6F1D2B61-D5A0-11CF-BFC7-444553540000
@@ -943,7 +973,7 @@ export class DInput implements IModule {
             // Add mouse if requested
             if (matchesFilter(DIDEVTYPE_MOUSE, DI8DEVTYPE_MOUSE)) {
                 devices.push({
-                    devType: DIDEVTYPE_MOUSE, // Use DI5 type for Re-Volt
+                    devType: instanceDevType(DI8DEVTYPE_MOUSE_TRADITIONAL, DIDEVTYPE_MOUSE),
                     instanceName: "Mouse",
                     productName: "Microsoft PS/2 Mouse",
                     // GUID_SysMouse: 6F1D2B60-D5A0-11CF-BFC7-444553540000
@@ -957,20 +987,21 @@ export class DInput implements IModule {
                 const gamepadState = System.getInstance().inputManager.getGamepadState();
                 if (gamepadState.connected) {
                     devices.push({
-                        devType: DIDEVTYPE_JOYSTICK,
+                        devType: instanceDevType(DI8DEVTYPE_JOYSTICK_STANDARD, DIDEVTYPE_JOYSTICK),
                         instanceName: "Gamepad",
                         productName: "Browser Gamepad",
                         guidInstance: GUID_SYS_GAMEPAD,
                         guidProduct: GUID_SYS_GAMEPAD
                     });
                 } else {
-                    Logger.verbose(LogCategory.SYSTEM, `IDirectInputA_EnumDevices: Joystick requested but no gamepad connected`);
+                    Logger.verbose(LogCategory.SYSTEM, `${apiName}: Joystick requested but no gamepad connected`);
                 }
             }
 
+
             // If no devices match filter, return success immediately
             if (devices.length === 0) {
-                Logger.log(LogCategory.SYSTEM, `IDirectInputA_EnumDevices: No devices match filter 0x${dwDevType.toString(16)}`);
+                Logger.log(LogCategory.SYSTEM, `${apiName}: No devices match filter 0x${dwDevType.toString(16)}`);
                 return DI_OK;
             }
 
@@ -980,18 +1011,18 @@ export class DInput implements IModule {
             // Save thunk context BEFORE starting enumeration
             const callbackManager = this.process.dispatcher.callbackManager;
             if (!callbackManager) {
-                Logger.warn(LogCategory.SYSTEM, 'IDirectInputA_EnumDevices: CallbackManager not available');
+                Logger.warn(LogCategory.SYSTEM, `${apiName}: CallbackManager not available`);
                 return DI_OK;
             }
             // EnumDevices is stdcall with 5 parameters including `this`.
             // The suspended frame must match the thunk's final RET 20,
             // otherwise callback completion restores ESP to the wrong address.
-            const frameId = callbackManager.saveSuspendedThunkContext(ctx, 20, "IDirectInputA_EnumDevices");
+            const frameId = callbackManager.saveSuspendedThunkContext(ctx, 20, di8 ? "IDirectInput8_EnumDevices" : "IDirectInputA_EnumDevices");
             if (frameId === 0) {
                 // The frame could not be saved (bad ESP / return address). Claiming
                 // suspension now would bind the chain to whatever OUTER frame happens to
                 // be on top of the stack; enumerate nothing instead.
-                Logger.warn(LogCategory.SYSTEM, 'IDirectInputA_EnumDevices: could not save suspended frame');
+                Logger.warn(LogCategory.SYSTEM, `${apiName}: could not save suspended frame`);
                 return DI_OK;
             }
 
@@ -999,7 +1030,7 @@ export class DInput implements IModule {
 
             const processNextDevice = (): void => {
                 if (currentIdx >= devices.length) {
-                    Logger.warn(LogCategory.SYSTEM, 'IDirectInputA_EnumDevices: processNextDevice called after all devices enumerated');
+                    Logger.warn(LogCategory.SYSTEM, `${apiName}: processNextDevice called after all devices enumerated`);
                     return;
                 }
 
@@ -1098,7 +1129,7 @@ export class DInput implements IModule {
                         return null;
                     },
                     false,
-                    "IDirectInputA_EnumDevices",
+                    di8 ? "IDirectInput8_EnumDevices" : "IDirectInputA_EnumDevices",
                     frameId,
                 );
 
@@ -1137,7 +1168,7 @@ export class DInput implements IModule {
                 processNextDevice();
             } catch (e) {
                 Logger.error(LogCategory.SYSTEM,
-                    `IDirectInputA_EnumDevices: callback dispatch failed: ${(e as Error)?.message ?? e}`);
+                    `${apiName}: callback dispatch failed: ${(e as Error)?.message ?? e}`);
             }
             if (!firstCallbackId) {
                 callbackManager.abandonSuspendedFrame(frameId);
@@ -1155,6 +1186,8 @@ export class DInput implements IModule {
                 stackCleanup: 20
             };
         };
+        // dinput<=7 EnumDevices keeps the legacy DIDEVTYPE_* instance encoding.
+        this.exports["IDirectInputA_EnumDevices"] = (ctx, mem, args) => enumDevicesImpl(ctx, mem, args, false);
 
         // Custom implementation for IDirectInputA_CreateDevice
         this.exports["IDirectInputA_CreateDevice"] = (ctx, mem, args) => {
@@ -1437,6 +1470,7 @@ export class DInput implements IModule {
             const thisPtr = args[0];
             const rguidProp = args[1];
             const pdiph = args[2];
+            if (rguidProp === DIPROP_RANGE) return this.joystickRangeProperty(thisPtr, pdiph, true);
 
             // DIPROP_BUFFERSIZE is passed as ordinal (low word of rguidProp pointer)
             if ((rguidProp & 0xFFFF0000) === 0 && rguidProp === DIPROP_BUFFERSIZE) {
@@ -1515,15 +1549,7 @@ export class DInput implements IModule {
             }
 
             if ((rguidProp & 0xFFFF0000) === 0 && rguidProp === DIPROP_RANGE) {
-                // DIPROPRANGE { header(16), lMin(+16), lMax(+20) }. Mouse/keyboard axes are
-                // relative → no defined range; absolute joystick axes report 0..65535.
-                const freshMem = this.getMemory();
-                const view = new DataView(freshMem.buffer, freshMem.byteOffset, freshMem.byteLength);
-                const device = this.getDevice(thisPtr);
-                const absolute = device?.deviceType === "joystick" || device?.deviceType === "gamepad";
-                view.setUint32(pdiph + 16, absolute ? 0 : DIPROPRANGE_NOMIN, true);
-                view.setUint32(pdiph + 20, absolute ? 65535 : DIPROPRANGE_NOMAX, true);
-                return DI_OK;
+                return this.joystickRangeProperty(thisPtr, pdiph, false);
             }
 
             if ((rguidProp & 0xFFFF0000) === 0 && rguidProp === DIPROP_AXISMODE) {
@@ -1802,7 +1828,9 @@ export class DInput implements IModule {
                 const e = events[i];
                 const addr = rgdod + i * stride;
                 view.setUint32(addr, e.dwOfs, true);
-                view.setUint32(addr + 4, e.dwData, true);
+                const joystickAxis = (device.deviceType === "joystick" || device.deviceType === "gamepad") &&
+                    (e.dwOfs === 0 || e.dwOfs === 4 || e.dwOfs === 12 || e.dwOfs === 16);
+                view.setUint32(addr + 4, joystickAxis ? scaleJoystickAxis(e.dwData | 0, device.axisRanges.get(e.dwOfs)) : e.dwData, true);
                 view.setUint32(addr + 8, e.dwTimeStamp, true);
                 view.setUint32(addr + 12, e.dwSequence, true);
             }
@@ -1893,10 +1921,13 @@ export class DInput implements IModule {
         this.exports["IDirectInput8A_AddRef"] = this.exports["IDirectInputA_AddRef"];
         this.exports["IDirectInput8A_Release"] = this.exports["IDirectInputA_Release"];
         // The five DX7-compatible methods reuse the IDirectInputA handlers verbatim. Registered
-        // as explicit literal aliases (not a loop over computed keys) so the signature validator
+        // as explicit literal assignments (not a loop over computed keys) so the signature validator
         // can statically see the IDirectInput8A vtable is complete (loop/template-literal keys
         // are invisible to its static scan → false "VTable incomplete" otherwise).
-        this.exports["IDirectInput8A_EnumDevices"] = this.exports["IDirectInputA_EnumDevices"];
+        // EnumDevices is the one DX7-compatible method that must NOT reuse the A handler: a DI8
+        // callback switches on the DI8DEVTYPE_* class byte (THUG2's keyboard branch wants 0x13),
+        // so the enumerated DIDEVICEINSTANCE carries the DI8 class+subtype encoding.
+        this.exports["IDirectInput8A_EnumDevices"] = (ctx, mem, args) => enumDevicesImpl(ctx, mem, args, true);
         this.exports["IDirectInput8A_GetDeviceStatus"] = this.exports["IDirectInputA_GetDeviceStatus"];
         this.exports["IDirectInput8A_RunControlPanel"] = this.exports["IDirectInputA_RunControlPanel"];
         // dinput8.dll accepts exactly DIRECTINPUT_VERSION 0x0800.
@@ -1926,7 +1957,9 @@ export class DInput implements IModule {
         this.exports["IDirectInput8W_QueryInterface"] = this.exports["IDirectInputA_QueryInterface"];
         this.exports["IDirectInput8W_AddRef"] = this.exports["IDirectInputA_AddRef"];
         this.exports["IDirectInput8W_Release"] = this.exports["IDirectInputA_Release"];
-        this.exports["IDirectInput8W_EnumDevices"] = this.exports["IDirectInputA_EnumDevices"];
+        // Same DI8 instance encoding as the A path. The struct payload is still ANSI-sized;
+        // no W caller has needed the wide strings so far (GUID and dwDevType are byte-identical).
+        this.exports["IDirectInput8W_EnumDevices"] = (ctx, mem, args) => enumDevicesImpl(ctx, mem, args, true);
         this.exports["IDirectInput8W_GetDeviceStatus"] = this.exports["IDirectInputA_GetDeviceStatus"];
         this.exports["IDirectInput8W_RunControlPanel"] = this.exports["IDirectInputA_RunControlPanel"];
         this.exports["IDirectInput8W_Initialize"] = this.exports["IDirectInput8A_Initialize"];
@@ -2486,6 +2519,35 @@ export class DInput implements IModule {
         return this.process.getCurrentMemory();
     }
 
+    private joystickRangeProperty(thisPtr: number, header: number, set: boolean): number {
+        if (!header || Mem.readUint32(header) !== 24 || Mem.readUint32(header + 4) !== 16) return DIERR_INVALIDPARAM;
+        const device = this.getDevice(thisPtr);
+        if (!device) return DIERR_INVALIDPARAM;
+        if (device.deviceType !== "joystick" && device.deviceType !== "gamepad") {
+            if (set) return DIERR_UNSUPPORTED;
+            Mem.writeUint32(header + 16, DIPROPRANGE_NOMIN);
+            Mem.writeUint32(header + 20, DIPROPRANGE_NOMAX);
+            return DI_OK;
+        }
+        const how = Mem.readUint32(header + 12);
+        const obj = Mem.readUint32(header + 8);
+        if (how === null || obj === null || how > DIPH_BYID) return DIERR_INVALIDPARAM;
+        const objects = getDeviceObjectSpecs(device.deviceType);
+        const axes = how === DIPH_DEVICE ? objects.filter(o => (o.dwType & DIDFT_ABSAXIS) !== 0) :
+            [findDeviceObject(objects, obj, how)].filter(o => o && (o.dwType & DIDFT_ABSAXIS) !== 0);
+        if (!axes.length) return DIERR_OBJECTNOTFOUND;
+        if (set) {
+            const min = Mem.readInt32(header + 16), max = Mem.readInt32(header + 20);
+            if (min === null || max === null || min >= max) return DIERR_INVALIDPARAM;
+            for (const axis of axes) device.axisRanges.set(axis!.dwOfs, [min, max]);
+        } else {
+            const [min, max] = device.axisRanges.get(axes[0]!.dwOfs) ?? [0, 65535];
+            Mem.writeUint32(header + 16, min);
+            Mem.writeUint32(header + 20, max);
+        }
+        return DI_OK;
+    }
+
     /**
      * IDirectInputDevice*::GetDeviceState — immediate-mode device state.
      *
@@ -2580,15 +2642,15 @@ export class DInput implements IModule {
             if (cbData < DIJOYSTATE_SIZE) return DIERR_INVALIDPARAM;
             const freshMem = this.getMemory();
             const view = new DataView(freshMem.buffer, freshMem.byteOffset, freshMem.byteLength);
-            mem.fill(0, lpvData, lpvData + DIJOYSTATE_SIZE);
+            freshMem.fill(0, lpvData, lpvData + cbData);
             inputManager.noteGuestGamepadRead();
             const gamepad = inputManager.getGamepadState();
             const axes = gamepad.axes;
-            view.setInt32(lpvData, axes[0], true);
-            view.setInt32(lpvData + 4, axes[1], true);
+            view.setInt32(lpvData, scaleJoystickAxis(axes[0], device?.axisRanges.get(0)), true);
+            view.setInt32(lpvData + 4, scaleJoystickAxis(axes[1], device?.axisRanges.get(4)), true);
             view.setInt32(lpvData + 8, 0, true);
-            view.setInt32(lpvData + 12, axes[2], true);
-            view.setInt32(lpvData + 16, axes[3], true);
+            view.setInt32(lpvData + 12, scaleJoystickAxis(axes[2], device?.axisRanges.get(12)), true);
+            view.setInt32(lpvData + 16, scaleJoystickAxis(axes[3], device?.axisRanges.get(16)), true);
             view.setInt32(lpvData + 20, 0, true);
             view.setUint32(lpvData + 24, 0, true);
             view.setUint32(lpvData + 28, 0, true);

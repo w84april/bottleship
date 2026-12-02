@@ -1,0 +1,38 @@
+import { expect, test } from "bun:test";
+import { DInput, scaleJoystickAxis } from "../../src/worker/modules/dinput/dinput";
+import { Mem } from "../../src/worker/core/memory/mem-accessor";
+
+test("joystick range changes apply per device or axis and reject reversed ranges", () => {
+    const mem = new Uint8Array(0x1000);
+    const view = new DataView(mem.buffer);
+    Mem.bind(() => mem);
+    const input = new DInput() as any;
+    const device = { deviceType: "joystick", axisRanges: new Map() };
+    input.getDevice = () => device;
+    const header = 0x100;
+    view.setUint32(header, 24, true);
+    view.setUint32(header + 4, 16, true);
+    expect(input.joystickRangeProperty(1, header, false)).toBe(0);
+    expect(view.getInt32(header + 16, true)).toBe(0);
+    expect(view.getInt32(header + 20, true)).toBe(65535);
+    view.setInt32(header + 16, -1000, true);
+    view.setInt32(header + 20, 1000, true);
+    expect(input.joystickRangeProperty(1, header, true)).toBe(0);
+    expect(device.axisRanges.size).toBe(4);
+    expect(scaleJoystickAxis(-32767, device.axisRanges.get(0))).toBe(-1000);
+    expect(scaleJoystickAxis(0, device.axisRanges.get(0))).toBe(0);
+    expect(scaleJoystickAxis(32767, device.axisRanges.get(0))).toBe(1000);
+    view.setUint32(header + 8, 4, true);
+    view.setUint32(header + 12, 1, true);
+    view.setInt32(header + 16, 0, true);
+    view.setInt32(header + 20, 255, true);
+    expect(input.joystickRangeProperty(1, header, true)).toBe(0);
+    expect(device.axisRanges.get(0)).toEqual([-1000, 1000]);
+    expect(device.axisRanges.get(4)).toEqual([0, 255]);
+    view.setInt32(header + 20, -1, true);
+    expect(input.joystickRangeProperty(1, header, true)).toBe(0x80070057);
+    expect(device.axisRanges.get(4)).toEqual([0, 255]);
+    expect(scaleJoystickAxis(0)).toBe(32768);
+    expect(scaleJoystickAxis(-32768)).toBe(0);
+    expect(scaleJoystickAxis(32767)).toBe(65535);
+});

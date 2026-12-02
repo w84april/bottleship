@@ -3,6 +3,8 @@
 // wired settings — distinct from the per-game manifest and from QualityConfig (the
 // HLE→WebGPU quality knobs, persisted separately under its own key).
 
+import { THUG2_GAMEPAD_KEYS } from "./input/hardware-bindings";
+
 export type FullscreenAspectPreset = "4:3" | "16:9" | "16:10";
 export type CanvasFilteringMode = "smooth" | "pixelated";
 
@@ -25,6 +27,11 @@ export type TouchMode = "auto" | "direct" | "trackpad" | "off";
 export const TOUCH_MODES: TouchMode[] = ["auto", "direct", "trackpad", "off"];
 
 export type UiSettings = {
+  /** Physical KeyboardEvent.code → Windows virtual key sent to the game. */
+  keyboardBindings: Record<string, number>;
+  /** Standard Gamepad API button index → Windows virtual key. */
+  gamepadKeyBindings: Record<string, number>;
+  gamepadStickKeys: "off" | "arrows" | "wasd";
   lockFullscreenAspect: boolean;
   fullscreenAspectPreset: FullscreenAspectPreset;
   integerScaling: boolean;
@@ -50,6 +57,13 @@ export type UiSettings = {
 export const UI_SETTINGS_STORAGE_KEY = "bottleship_ui_settings_v1";
 
 export const DEFAULT_UI_SETTINGS: UiSettings = {
+  keyboardBindings: {
+    ArrowDown: 0x62, ArrowLeft: 0x64, ArrowRight: 0x66, ArrowUp: 0x68,
+    AltRight: 0x61, Slash: 0x67, ShiftRight: 0x69,
+    Semicolon: 0x26, Quote: 0xde, KeyL: 0x25,
+  },
+  gamepadKeyBindings: { ...THUG2_GAMEPAD_KEYS, 12: 0x57, 13: 0x53, 14: 0x41, 15: 0x44 },
+  gamepadStickKeys: "wasd",
   lockFullscreenAspect: true,
   fullscreenAspectPreset: "4:3",
   integerScaling: false,
@@ -66,6 +80,13 @@ export const DEFAULT_UI_SETTINGS: UiSettings = {
 };
 
 const clamp01 = (n: number): number => (Number.isFinite(n) ? Math.min(1, Math.max(0, n)) : 1);
+
+function keyBindings(raw: unknown, gamepad = false): Record<string, number> {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
+  return Object.fromEntries(Object.entries(raw).filter(([key, vk]) =>
+    (gamepad ? /^(?:[0-9]|1[0-5])$/.test(key) : /^[A-Za-z][A-Za-z0-9]{0,39}$/.test(key)) &&
+    Number.isInteger(vk) && vk > 0 && vk <= 0xff));
+}
 
 export function loadUiSettings(): UiSettings {
   if (typeof window === "undefined") return DEFAULT_UI_SETTINGS;
@@ -104,6 +125,10 @@ export function loadUiSettings(): UiSettings {
     const touchIdleFade = parsed.touchIdleFade ?? DEFAULT_UI_SETTINGS.touchIdleFade;
 
     return {
+      keyboardBindings: keyBindings(parsed.keyboardBindings ?? DEFAULT_UI_SETTINGS.keyboardBindings),
+      gamepadKeyBindings: keyBindings(parsed.gamepadKeyBindings ?? DEFAULT_UI_SETTINGS.gamepadKeyBindings, true),
+      gamepadStickKeys: parsed.gamepadStickKeys === "off" || parsed.gamepadStickKeys === "arrows" || parsed.gamepadStickKeys === "wasd"
+        ? parsed.gamepadStickKeys : DEFAULT_UI_SETTINGS.gamepadStickKeys,
       lockFullscreenAspect,
       fullscreenAspectPreset,
       integerScaling,

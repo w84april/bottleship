@@ -18,6 +18,7 @@ export interface InputStatus {
   padConnected: boolean;
   padLabel: string | null;
   guestActive: boolean;
+  keyboardMapped?: boolean;
 }
 
 const GamepadGlyph: React.FC = () => (
@@ -30,13 +31,14 @@ const GamepadGlyph: React.FC = () => (
 );
 
 export const InputStatusOverlay: React.FC<{ status: InputStatus }> = ({ status }) => {
-  const { padConnected, padLabel, guestActive } = status;
+  const { padConnected, padLabel, guestActive, keyboardMapped } = status;
 
   if (!padConnected && !guestActive) return null;
 
   const state = guestActive ? "active" : padConnected ? "connected" : "idle";
   const title = guestActive
     ? `${padLabel ?? "Gamepad"} — in use by the game`
+    : keyboardMapped ? `${padLabel ?? "Gamepad"} — keyboard bindings enabled`
     : `${padLabel ?? "Gamepad"} — connected (game not using it)`;
 
   return (
