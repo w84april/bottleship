@@ -51,6 +51,55 @@ Optional env, all off by default:
 | `BS_APPS_DIR` | serve `/apps/*.wgb` off a separate mount — the self-hosted equivalent of the R2 bucket behind `functions/apps/[[path]].ts`, so multi-GB bundles stay out of `dist` |
 | `BS_AUTH_USER` + `BS_AUTH_PASS` | HTTP Basic auth over the whole site (private stands). `/healthz` stays open for container probes |
 
+### Vercel and local saves
+
+Import the repository in Vercel with the repository root as the Root Directory and
+`main` as the production branch. The checked-in `vercel.json` configures the Vite
+build, locked Bun install, `dist` output, and COOP/COEP response headers. Vercel
+does not apply Cloudflare's `public/_headers` file. The public HTTPS v86 submodule
+is fetched by Vercel's Git integration; its built JavaScript and the checked-in
+WebAssembly assets do not need a Rust build on Vercel.
+
+Game saves stay on the player's device in browser storage (OPFS),
+keyed by the bundle's game ID. No server, database, or Vercel writable filesystem
+is needed. Save in the game, then reopen the same bundle on the same browser
+profile and site address. Use the project's stable production domain or a custom
+domain: each preview/deployment hostname and `localhost` have separate storage.
+A redeploy at the same production address keeps that address's saves. Clearing
+site data removes them; private browsing does not retain them after the session.
+**Settings → Library & Storage → Make persistent** requests protection against
+automatic browser eviction; the browser decides whether to grant it.
+
+To move existing localhost saves to Vercel:
+
+1. Return to the library on localhost, then open **Settings → Library & Storage**
+   and use **Download saves (.zip)** for the game.
+2. Import and launch the same WGB on the production site once, then return to the
+   library. This creates the matching game's storage container.
+3. In **Settings → Library & Storage**, use **Import saves (.zip)** for that game,
+   then relaunch it and use its Load Game/Continue action.
+
+For THUG2, use a WGB whose manifest includes `emulator.createDirs: ["Save"]`;
+see [THUG2 saving](thug2.md#saving). Preserve its game ID when repairing the bundle.
+Game bundles are not included in the Git deployment: import your WGB through the
+library, or configure separate bundle hosting with HTTP Range support. The
+Cloudflare `APPS` R2 binding and Pages Functions do not run on Vercel.
+
+Check a deployed page's response headers and browser capabilities:
+
+```bash
+curl -I https://your-production-domain/
+# Cross-Origin-Opener-Policy: same-origin
+# Cross-Origin-Embedder-Policy: require-corp
+```
+
+The browser should report `window.crossOriginIsolated === true` and expose
+`navigator.storage.getDirectory()`. Verify persistence by saving, closing the
+game tab, reopening the same production address, and loading the saved game.
+The [browser save regression](../tools/harness/regression/browser-save-persistence.harness.ts)
+automates a VFS save write and read across a fresh page and worker on any static
+deployment; set `WGB` and `BS_DEV_URL` as described in the script.
+
 ### Containers
 
 `deploy/docker-compose.yml` runs the stock `oven/bun` image over a bind-mounted payload —
