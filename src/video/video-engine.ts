@@ -31,6 +31,7 @@ import {
     setCtrl,
     getCtrl,
     STATE_PLAYING,
+    STATE_PAUSED,
     CTRL_STATE,
     CTRL_DATA_LENGTH,
     CTRL_PLAY_CURSOR,
@@ -587,6 +588,13 @@ export class VideoEngine {
         const s = this.sessions.get(jsHandle);
         if (!s) return;
         this.exp().decoder_goto_frame(s.wasmHandle, frame);
+    }
+
+    /** Pause the consumer as well as the caller's decode loop, retaining queued PCM. */
+    setAudioPaused(jsHandle: number, paused: boolean): void {
+        const s = this.sessions.get(jsHandle);
+        if (!s?.sab || !s.audioPlaybackStarted) return;
+        setCtrl(s.sab, CTRL_STATE, paused ? STATE_PAUSED : STATE_PLAYING);
     }
 
     getInfo(jsHandle: number): VideoInfo | null {

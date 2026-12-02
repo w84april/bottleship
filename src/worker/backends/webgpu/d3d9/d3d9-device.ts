@@ -103,10 +103,11 @@ import { statsOverlay } from "../../../core/stats-overlay";
 import {
     compileVertexShader, compilePixelShader, linkProgram, computeCubeMask, computeVolumeMask,
     computeVertexVolumeMask,
-    CompiledVs, CompiledPs, LinkResult, RawVertexElement, PROG_BIND,
+    CompiledVs, CompiledPs, RawVertexElement, PROG_BIND,
 } from "./shader";
 import type { CensusSummary } from "./shader/census";
 import { AlphaTest, alphaTestSnippet } from "./shader/sm-wgsl";
+import { linkFixedVertexPixelShader, type FixedVertexPixelShader } from "./shader/link/fixed-vertex-pixel";
 import { devices as d3d9Devices, noteD3D9TextureUpload, twinStateBlocks } from "../../../modules/d3d9/shared-state";
 import { pixelShaderComObjects, vertexDeclComObjects, vertexShaderComObjects } from "./d3d9-com-objects";
 // renderSpace only: the windowed regime is exactly where the guest picture space and the
@@ -2527,13 +2528,13 @@ export class D3D9Device {
         });
     }
 
-    private beginShaderPair(vs: CompiledVs, ps: CompiledPs | null): ShaderPairDiagnosticRecord {
+    private beginShaderPair(vs: CompiledVs | null, ps: CompiledPs | null): ShaderPairDiagnosticRecord {
         const handle = this.shaderDiagnosticNextPair++;
         const pair: ShaderPairDiagnosticRecord = {
             handle,
             vsHandle: this.activeVertexShader,
             psHandle: ps ? this.activePixelShader : null,
-            vsVersion: `vs_${vs.prog.major}_${vs.prog.minor}`,
+            vsVersion: vs ? `vs_${vs.prog.major}_${vs.prog.minor}` : "fixed-function",
             psVersion: ps ? `ps_${ps.prog.major}_${ps.prog.minor}` : null,
             wgsl: null,
             build: "pending",
@@ -2552,7 +2553,9 @@ export class D3D9Device {
      * comes from the emitter's own dispatch (LinkResult.census), so an opcode the emitter
      * never reaches cannot read as supported — which scanning the generated text for markers
      * could not distinguish. */
-    private recordShaderCensus(pair: ShaderPairDiagnosticRecord, link: LinkResult): void {
+    private recordShaderCensus(pair: ShaderPairDiagnosticRecord, link: {
+        wgsl: string; census: { vs: CensusSummary | null; ps: CensusSummary | null };
+    }): void {
         pair.wgsl = link.wgsl;
         pair.build = "linked";
         const apply = (record: ShaderDiagnosticRecord | undefined, summary: CensusSummary | null): void => {
@@ -3788,6 +3791,7 @@ export class D3D9Device {
      * full-screen composite that ghosts — with nothing logged, because every draw "succeeded".
      */
     private isProgrammable(): boolean {
+        if (this.getActivePsShader() !== null) return true;
         if (this.activeVertexShader === 0 || !this.vsShaderRegistry.has(this.activeVertexShader)) return false;
         if (!this.activeDeclIsPreTransformed()) return true;
         // The PIXEL shader survives a pre-transformed declaration (`use_ps` carries no such
@@ -10287,6 +10291,7 @@ export class D3D9Device {
         fvfOverride?: number,
         stride0Override = 0,
         slotMask = this.activeSlotMask(),
+        pixelShader: CompiledPs | null = null,
     ): number {
         if (!this.rasterStateSupported(topology)) return -1;
         // Validate blend inputs before creating the pipeline. Valid FVF XYZBn and declaration
@@ -10341,9 +10346,10 @@ export class D3D9Device {
         // real hardware draws such a call, and refusing it here is us being stricter than the
         // contract. Vertex samplers are not part of the fixed function at all — it has no
         // vertex-texture fetch — so they cannot make an FFP draw unrepresentable either.
-        const ffpSampledStages = fvfOverride !== undefined ? 1 : this.activeStageCount();
+        const ffpSampledStages = pixelShader ? Math.max(1, ...[...pixelShader.analysis.readsTexcoord].map(n => n + 1))
+            : fvfOverride !== undefined ? 1 : this.activeStageCount();
         const ffpSampledMask = (1 << ffpSampledStages) - 1;
-        const unsupportedSampler = this.firstUnsupportedSamplerStage(false, ffpSampledStages, false);
+        const unsupportedSampler = this.firstUnsupportedSamplerStage(pixelShader !== null, ffpSampledStages, false);
         if (unsupportedSampler !== null) {
             Logger.error(LogCategory.D3D9,
                 `[D3D9] sampler stage ${unsupportedSampler.stage} uses unsupported feature ` +
@@ -10353,7 +10359,7 @@ export class D3D9Device {
         // The fixed-function fragment ABI only declares 2-D textures. Programmable
         // dcl_volume draws take the path below; refuse a volume bound to FFP rather than
         // silently binding a dimension-mismatched fallback view.
-        if ((this.boundVolumeMask() & ffpSampledMask) !== 0) {
+        if (!pixelShader && (this.boundVolumeMask() & ffpSampledMask) !== 0) {
             Logger.error(LogCategory.D3D9, "[D3D9] volume texture requires the programmable 3-D shader path; refusing FFP draw");
             return -1;
         }
@@ -10361,7 +10367,11 @@ export class D3D9Device {
         // the coordinate set as a direction. The mask is part of the pipeline key (dimMask), the
         // shader declares texture_cube for those stages, and the bind-group layout is built for
         // the same mask — WebGPU types a texture slot by view dimension, so the three must agree.
-        const cubeMask = this.boundCubeMask() & ffpSampledMask;
+        const comparisonMask = pixelShader ? this.boundComparisonMask() : 0;
+        const cubeMask = pixelShader ? (computeCubeMask(pixelShader) | this.boundCubeMask()) & ~comparisonMask
+            : this.boundCubeMask() & ffpSampledMask;
+        const volumeMask = pixelShader ? (computeVolumeMask(pixelShader) | this.boundVolumeMask()) & ~comparisonMask : 0;
+        const pixelSamplerStates = pixelShader ? this.samplerShaderStates(null, pixelShader, 0) : null;
         // Cull is not read through getRS (it rides the numeric pipeline key), so the toggle
         // joins the per-draw override here; setDebugToggle drops the caches, so no entry
         // built under the opposite setting survives to be reused.
@@ -10374,7 +10384,8 @@ export class D3D9Device {
         const topologyKey = `|topo${topology}|fc${forceCullNone ? 1 : 0}`;
         const cacheKey = (fvfOverride !== undefined
             ? `ps${fvfOverride}|${this.blendCacheKey(key, 0, 1)}`
-            : this.blendCacheKey(key, stride0Override, slotMask)) + topologyKey;
+            : this.blendCacheKey(key, stride0Override, slotMask)) + topologyKey + (pixelShader
+                ? `|pixel${this.activePixelShader}|cm${cubeMask}|dm${comparisonMask}|vm${volumeMask}|pj${this.projectedStageKey()}|${dxSamplerShaderStatesKey(pixelSamplerStates!)}` : "");
         const cachedId = this.pipelineCache.get(cacheKey);
         if (cachedId !== undefined) {
             d3d9PerfBackendInc("pipelineCacheHits");
@@ -10407,6 +10418,18 @@ export class D3D9Device {
         let ffpStageCount = 1;
 
         const alphaTest = this.getAlphaTest();
+        const pair = pixelShader ? this.beginShaderPair(null, pixelShader) : null;
+        let pixelLink: FixedVertexPixelShader | undefined;
+        if (pixelShader) {
+            try {
+                pixelLink = linkFixedVertexPixelShader(pixelShader, alphaTest, cubeMask, volumeMask,
+                    comparisonMask, this.boundComparisonSamplers(), pixelSamplerStates!, this.projectedStageKey(), this.flatShadingEnabled());
+            } catch (error) {
+                if (pair) { pair.build = "failed"; pair.error = String(error); }
+                Logger.error(LogCategory.D3D9, `[D3D9] fixed vertex/pixel shader link failed: ${error}`);
+                return -1;
+            }
+        }
         const ffpSamplerStates = this.samplerShaderStates(null, null,
             fvfOverride !== undefined ? 1 : this.activeStageCount());
         // D3DRS_LIGHTING bit (24) of the pipeline key selects the lit FFP shader variant.
@@ -10431,12 +10454,13 @@ export class D3D9Device {
             // One layout per slot the mask names — the same mask the draw's bindings come
             // from, so the pipeline can never declare a slot the draw leaves unbound. Only a
             // CPU-converted draw overrides slot 0's stride (its bytes are repacked).
-            ffpStageCount = this.activeStageCount();
+            ffpStageCount = pixelLink?.texcoordCount ?? this.activeStageCount();
             const strides = this.slotStrides(stride0Override);
             const built = buildShaderFromDecl(declElements, alphaTest, lit, ffpStageCount, strides, slotMask,
-                this.texGenActive(ffpStageCount), ffpSamplerStates, this.flatShadingEnabled(), cubeMask);
+                this.texGenActive(ffpStageCount), ffpSamplerStates, this.flatShadingEnabled(), cubeMask, pixelLink);
             shaderModule = gpuDevice.createShaderModule({ code: built.wgsl });
-            this.observeShaderCompilation(shaderModule, null, "ffp-declaration");
+            this.observeShaderCompilation(shaderModule, pair, "ffp-declaration");
+            if (pair) pair.wgsl = built.wgsl;
             vertexBuffers = built.buffers;
             hasTexture = built.hasTexture;
         } else {
@@ -10448,13 +10472,13 @@ export class D3D9Device {
             const fvf = this.stateTracker.getFVF();
             const boundStride = this.slotStride(0, stride0Override);
             const layout = buildVertexLayout(fvf, boundStride);
-            ffpStageCount = this.activeStageCount();
+            ffpStageCount = pixelLink?.texcoordCount ?? this.activeStageCount();
             const texGen = this.texGenActive(ffpStageCount);
-            shaderModule = gpuDevice.createShaderModule({
-                code: buildShader(fvf, alphaTest, lit, ffpStageCount, texGen, boundStride, ffpSamplerStates,
-                    this.flatShadingEnabled(), cubeMask),
-            });
-            this.observeShaderCompilation(shaderModule, null, "ffp-fvf");
+            const wgsl = buildShader(fvf, alphaTest, lit, ffpStageCount, texGen, boundStride, ffpSamplerStates,
+                this.flatShadingEnabled(), cubeMask, pixelLink);
+            shaderModule = gpuDevice.createShaderModule({ code: wgsl });
+            this.observeShaderCompilation(shaderModule, pair, "ffp-fvf");
+            if (pair) pair.wgsl = wgsl;
             vertexBuffers = [{ arrayStride: layout.arrayStride, attributes: layout.attributes }];
             hasTexture = layout.hasTexture || texGen;
         }
@@ -10479,7 +10503,8 @@ export class D3D9Device {
             pipeline = gpuDevice.createRenderPipeline({
                 // Shared explicit layout when the FFP dynamic-offset shape is on (one cached bind
                 // group serves every FFP draw); WebGPU's implicit per-pipeline layout otherwise.
-                layout: this.backendExecutor.getFfpPipelineLayout(cubeMask),
+                layout: pixelShader ? this.backendExecutor.getProgrammableLayout(cubeMask, comparisonMask, volumeMask).pipelineLayout
+                    : this.backendExecutor.getFfpPipelineLayout(cubeMask),
                 vertex: {
                     module: shaderModule,
                     entryPoint: "vs_main",
@@ -10507,16 +10532,23 @@ export class D3D9Device {
             });
         } catch (e) {
             void gpuDevice.popErrorScope().catch(() => undefined);
+            if (pair) { pair.build = "failed"; pair.error = String(e); }
             Logger.error(LogCategory.D3D9, `[D3D9] fixed-function pipeline build failed: ${e}`);
             return -1;
         }
-        this.observePipelineValidation(gpuDevice, null, "ffp-pipeline");
+        this.observePipelineValidation(gpuDevice, pair, "ffp-pipeline");
+        if (pair && pixelLink) this.recordShaderCensus(pair, { wgsl: pair.wgsl!, census: { vs: null, ps: pixelLink.census } });
 
         // Strides AND per-slot attribute extents from the SAME layouts this pipeline was built
         // with — the executor sizes every non-indexed draw against both (planVertexRangePadding).
         d3d9NoteFfpSamplerDims(cubeMask);
-        const pipelineId = this.backendExecutor.registerPipeline(pipeline, hasTexture, false, ffpStageCount,
+        const pipelineId = this.backendExecutor.registerPipeline(pipeline, pixelShader ? pixelShader.analysis.samplesTexture : hasTexture, pixelShader !== null, ffpStageCount,
             layoutStrides(vertexBuffers), layoutAttributeEnds(vertexBuffers), undefined, cubeMask);
+        if (pair) {
+            pair.build = "linked";
+            pair.pipelineId = pipelineId;
+            this.shaderPipelinePairs.set(pipelineId, pair.handle);
+        }
         this.pipelineCache.set(cacheKey, pipelineId);
         return pipelineId;
     }
@@ -10695,6 +10727,12 @@ export class D3D9Device {
         }
         const vs = this.getActiveVsShader();
         if (!vs) {
+            const ps = this.getActivePsShader();
+            if (ps) {
+                const pipelineId = this.resolvePipelineId(this.buildPipelineKey(), topology, forceCullNone,
+                    undefined, strideOverride ?? 0, slotMask, ps);
+                return this.programmablePipelineResult(pipelineId, attributeDraw);
+            }
             if (memoVerify) notePipelineMemoMismatch("bail:noVertexShader");
             return -1;
         }
@@ -11479,19 +11517,18 @@ export class D3D9Device {
     private captureDrawState(forceFull = false): number {
         const vs = this.getActiveVsShader();
         const ps = this.getActivePsShader();
-        // Only the programmable-PS branch is memoised: the hybrid NULL-PS branch below reads
-        // the fixed-function block (transforms, lights, material), which has no generation of
-        // its own, and a memo without one would go stale invisibly.
+        // Memoise only a programmable VS + PS: either fixed-function stage reads state
+        // (transforms, lights, material) without its own generation, so reuse would go stale.
         // CEILING ABLATION (diagnostic only, renders wrong): force the memo to hit, so the whole
         // per-draw state assembly is skipped. Every safe JS lever measured ~0 individually; this
         // is what the entire capture path is worth, measured the same way the memory-guard
         // ceiling was.
-        if (!forceFull && ps !== null && this.lastCaptureIndex >= 0
+        if (!forceFull && vs !== null && ps !== null && this.lastCaptureIndex >= 0
             && (globalThis as { __d3d9ForceCaptureMemo?: boolean }).__d3d9ForceCaptureMemo) {
             d3d9PerfBackendInc("captureMemoHits");
             return this.lastCaptureIndex;
         }
-        if (!forceFull && ps !== null && !(globalThis as { __noD3D9KeyMemo?: boolean }).__noD3D9KeyMemo) {
+        if (!forceFull && vs !== null && ps !== null && !(globalThis as { __noD3D9KeyMemo?: boolean }).__noD3D9KeyMemo) {
             // lastCaptureIndex is reset to -1 at the frame boundary, which is what keeps an
             // index from a recycled slot pool out of this comparison.
             if (this.lastCaptureIndex >= 0
@@ -11545,7 +11582,8 @@ export class D3D9Device {
             ? Math.min(vs.analysis.constantCount, VS_FLOAT_REGISTER_COUNT)
                 + 2 + (programmableClipPlanes ? 6 : 0)
             : 0;
-        const vsLen = vs ? vsCVecs * 4 + SHADER_INTEGER_REGISTER_COUNT * 4 + SHADER_BOOLEAN_BANK_BYTES / 4 : 0;
+        const vsLen = vs ? vsCVecs * 4 + SHADER_INTEGER_REGISTER_COUNT * 4 + SHADER_BOOLEAN_BANK_BYTES / 4
+            : ps ? FFP_UNIFORM_FLOATS : 0;
         // ps_3_0 exposes two distinct banks: c0-c223 and b0-b15.  The WGSL
         // recompiler packs b# immediately after the float bank, so a shader that
         // references b# needs that tail included in every per-draw snapshot.
@@ -11606,6 +11644,13 @@ export class D3D9Device {
                 this.vsIntegerBits, this.vsBooleanMask, this.vsConstantBits, vsConstantLen)
             : 0;
         state.vsVersion = vs ? withPixelCenterVersion(constantsVersion, dx, dy) : 0;
+        if (!vs && ps) {
+            const target = this.getCurrentTargetSize();
+            const stageCount = Math.max(1, ...[...ps.analysis.readsTexcoord].map(n => n + 1));
+            state.vsConst.set(this.buildFfpUniformBlock(this.viewport.width || target.w, this.viewport.height || target.h,
+                this.resolveFfpStages(stageCount)));
+            state.vsVersion = this.copyConstantPrefixWithKey(state.vsBits, state.vsBits, vsLen);
+        }
         if (ps) {
             if (ps.analysis.usesLegacyBumpEnv) {
                 state.psConst.fill(0, 0, psLen);
@@ -13317,6 +13362,7 @@ export function emitFfpShader(d: {
     /** D3DRS_SHADEMODE == D3DSHADE_FLAT: the colour varyings take the provoking vertex
      *  unchanged instead of being interpolated. Part of the pipeline key (rasterStateKey). */
     flatShading?: boolean;
+    pixelShader?: FixedVertexPixelShader;
 }): string {
     const objectPosition = d.positionExpr ?? "input.pos";
     const objectPositionW = d.positionWExpr ?? "1.0";
@@ -13411,7 +13457,7 @@ export function emitFfpShader(d: {
     const stageCount = Math.max(1, Math.min(d.stageCount ?? 1, FFP_MAX_STAGES));
     // A stage samples whenever the pipeline was built to: either the vertex carries texture
     // coordinates, or a stage generates its own (D3DTSS_TCI_*) and needs no attribute at all.
-    const samples = d.hasTex || d.texGen;
+    const samples = d.hasTex || d.texGen || d.pixelShader !== undefined;
     const cubeStageMask = (d.cubeStageMask ?? 0) >>> 0;
     const stageIsCube = (s: number): boolean => ((cubeStageMask >>> s) & 1) !== 0;
     const stageBindings = samples
@@ -13591,7 +13637,7 @@ export function emitFfpShader(d: {
     return `
 ${FFP_UNIFORM_STRUCT_WGSL}
 @group(0) @binding(0) var<uniform> u: Uniforms;
-${stageBindings}
+${d.pixelShader?.declarations ?? stageBindings}
 
 struct VertexInput {
     ${d.inputFields.join(",\n    ")}
@@ -13643,7 +13689,7 @@ ${texCoordBody}
 
 ${emitFfpCombinerWgsl(unhandledOpMagenta() ? "vec4<f32>(1.0, 0.0, 1.0, 1.0)" : "dst")}
 
-@fragment
+${d.pixelShader?.fragment ?? `@fragment
 fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
     ${clipFsBody}
     let _diff = input.color;
@@ -13662,7 +13708,7 @@ ${stageBody}
     }
     if (u.fogParams.w > 0.0) { _c = vec4<f32>(mix(_c.rgb, u.fogColor.rgb, _fogFactor), _c.a); }
     return _c;
-}
+}`}
 `;
 }
 
@@ -13671,7 +13717,7 @@ ${stageBody}
 function buildShader(fvf: number, alphaTest: AlphaTest | null = null, litRequested = false, stageCount = 1,
                      texGen = false, boundStride = 0,
                      samplerStates?: ReadonlyMap<number, SamplerSpec>, flatShading = false,
-                     cubeStageMask = 0): string {
+                     cubeStageMask = 0, pixelShader?: FixedVertexPixelShader): string {
     const f = planFvf(fvf, boundStride);
     const lit = litRequested && !f.hasRhw;
 
@@ -13728,6 +13774,7 @@ function buildShader(fvf: number, alphaTest: AlphaTest | null = null, litRequest
         samplerStates,
         alphaTest,
         flatShading,
+        pixelShader,
     });
 }
 
@@ -13882,6 +13929,7 @@ function buildShaderFromDecl(
     flatShading = false,
     /** Stages whose bound texture is a cube map — see emitFfpShader.cubeStageMask. */
     cubeStageMask = 0,
+    pixelShader?: FixedVertexPixelShader,
 ): {
     wgsl: string;
     /** One layout per stream slot, indexed by stream number; null for slots the
@@ -14104,6 +14152,7 @@ function buildShaderFromDecl(
         texGen,
         texCoordExprs,
         stageCount,
+        pixelShader,
         cubeStageMask,
         lit,
         colorExpr,

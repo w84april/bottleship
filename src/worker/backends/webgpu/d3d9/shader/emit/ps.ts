@@ -309,6 +309,7 @@ export function emitPsMain(
     samplerStates?: ReadonlyMap<number, SamplerSpec>,
     /** Emit programmable D3D9 user clip-plane tests at fragment invocation. */
     clipPlanes = false,
+    includeFogPrelude = true,
 ): string {
     const ps1x = prog.major === 1;
     const writesColor: [boolean, boolean, boolean, boolean] = [
@@ -568,7 +569,7 @@ export function emitPsMain(
     }
 
     const outputType = needsOutputStruct ? "PsOutput" : "@location(0) vec4<f32>";
-    const fogPrelude = fog ? `${FFP_FOG_WGSL}\n\n` : "";
+    const fogPrelude = fog && includeFogPrelude ? `${FFP_FOG_WGSL}\n\n` : "";
     const outputStruct = needsOutputStruct ? [
         "struct PsOutput {",
         "    @location(0) color: vec4<f32>,",

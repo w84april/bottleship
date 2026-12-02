@@ -30,6 +30,7 @@ export interface UniformEmitOptions {
     usesLegacyBumpEnv: boolean;
     ffpStages: number;
     vsConstantMode?: VsConstantMode;
+    skipVertex?: boolean;
 }
 
 function emitConstantBanks(stage: "vs" | "ps", constantCount: number, tail = ""): string {
@@ -44,7 +45,9 @@ function emitConstantBanks(stage: "vs" | "ps", constantCount: number, tail = "")
 
 export function emitUniformDeclarations(emitter: Emitter, opts: UniformEmitOptions): void {
     const storageVs = opts.vsConstantMode === "instance-storage";
-    if (storageVs) {
+    if (opts.skipVertex) {
+        // The fixed-function vertex stage supplies its own uniform block at this binding.
+    } else if (storageVs) {
         // WBUF MegaBatch eligibility excludes VS integer/boolean-bank consumers, so a slot
         // carries only the float bank; the other banks would inflate every slot without
         // being observable to the generated shader.

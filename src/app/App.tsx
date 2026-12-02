@@ -53,6 +53,7 @@ import type {
 import { INPUT_BUFFER_SIZE, INPUT_INDEX } from "../input/sab-layout";
 import { GuestCursorRenderer } from "./guest-cursor";
 import { inputDevice } from "../input/virtual-device";
+import { publishKeyboardKeys, publishGamepadKeys } from "../input/hardware-bindings";
 import { relativeIntent } from "../input/relative-intent";
 import { HostPointerTrack } from "../input/host-pointer-track";
 import { touchDriver } from "../input/touch/driver";
@@ -1968,10 +1969,14 @@ export default function App() {
       recordSample(inputView);
     };
 
+    const heldHardwareKeys = new Map<string, number>();
     const handleKey = (event: KeyboardEvent, state: number) => {
       const inputView = globalInputView;
       if (!inputView) return;
-
+      const target = event.target as HTMLElement | null;
+      const editing = !!target && (target.isContentEditable ||
+        target.tagName === "INPUT" || target.tagName === "TEXTAREA" || target.tagName === "SELECT" ||
+        !!target.closest("[data-host-input]"));
       // F11 = host fullscreen (Element Fullscreen API on the canvas panel). Not forwarded
       // to the guest — browsers reserve F11 for chrome fullscreen, and our hint advertises it.
       if (event.code === "F11") {
@@ -1980,6 +1985,9 @@ export default function App() {
         if (state === 1) toggleFullscreenRef.current();
         return;
       }
+
+      // A release still clears a key pressed before focus moved into the host UI.
+      if (editing && (state === 1 || !heldHardwareKeys.has(event.code))) return;
 
       // Right Ctrl = deliberate host-release key for pointer lock. When locked, release and
       // suppress auto re-acquire (handlePointerLockChange / updatePointerLockIntent) until the
@@ -2026,8 +2034,11 @@ export default function App() {
         void audioEngine?.resume();
       }
 
-      const vk = event.keyCode & 0xff;
-      inputDevice.setKey(vk, state === 1, "hw-key");
+      const vk = heldHardwareKeys.get(event.code) ??
+        uiSettingsRef.current.keyboardBindings[event.code] ?? (event.keyCode & 0xff);
+      if (state === 1) heldHardwareKeys.set(event.code, vk);
+      else heldHardwareKeys.delete(event.code);
+      publishKeyboardKeys(inputDevice, heldHardwareKeys);
       inputDevice.commit();
       recordSample(inputView, vk, state);
     };
@@ -2211,6 +2222,7 @@ export default function App() {
     // Nothing any producer holds may survive focus loss — a key or button still down
     // when the tab goes away has no release event coming.
     const handleBlur = () => {
+      heldHardwareKeys.clear();
       inputDevice.releaseAllSources();
       // Do NOT let the presser publish here: its own immediate commit would ship the
       // frame where the pad is released but not yet re-asserted, which reads as a
@@ -2621,6 +2633,9 @@ export default function App() {
     let lastGamepadConnected = 0;
     let lastGamepadButtons = 0;
     let lastGamepadAxes = [0, 0, 0, 0];
+    let lastBindings: UiSettings["gamepadKeyBindings"] | null = null;
+    let lastStickKeys: UiSettings["gamepadStickKeys"] = "off";
+    let lastKeyInputEnabled = false;
 
     // Input-status overlay: derive "game is using the pad" from the worker's
     // guestGamepadSeq counter (bumped on DInput Acquire/GetDeviceState / joyGetPosEx).
@@ -2665,7 +2680,12 @@ export default function App() {
         // pads: when it says connected but the guest buffer disagrees, republish now.
         // One-directional on purpose — the harness' padPlug drives the same slot from
         // the worker side and must not be fought by a host that sees no pad.
-        const changed = connected !== lastGamepadConnected ||
+        const settings = uiSettingsRef.current;
+        const keyInputEnabled = document.hasFocus() && !document.hidden &&
+          !(document.activeElement as HTMLElement | null)?.closest("[data-host-input], input, textarea, select, [contenteditable=true]");
+        const changed = settings.gamepadKeyBindings !== lastBindings ||
+          settings.gamepadStickKeys !== lastStickKeys || keyInputEnabled !== lastKeyInputEnabled ||
+          connected !== lastGamepadConnected ||
           buttonsMask !== lastGamepadButtons ||
           axes[0] !== lastGamepadAxes[0] ||
           axes[1] !== lastGamepadAxes[1] ||
@@ -2679,7 +2699,15 @@ export default function App() {
             buttons: buttonsMask,
             axes: [axes[0], axes[1], axes[2], axes[3]],
           }, "hw-pad");
+          publishGamepadKeys(inputDevice, {
+            connected: livePad !== null && keyInputEnabled,
+            buttons: buttonsMask,
+            axes: [axes[0], axes[1], axes[2], axes[3]],
+          }, settings.gamepadKeyBindings, settings.gamepadStickKeys);
           inputDevice.commit({ immediate: true });
+          lastBindings = settings.gamepadKeyBindings;
+          lastStickKeys = settings.gamepadStickKeys;
+          lastKeyInputEnabled = keyInputEnabled;
           lastGamepadConnected = connected;
           lastGamepadButtons = buttonsMask;
           lastGamepadAxes = axes;
@@ -3331,7 +3359,9 @@ export default function App() {
             onHostAction={handleHostAction}
           />
         )}
-        {workerStatus === "ready" && <InputStatusOverlay status={inputStatus} />}
+        {workerStatus === "ready" && <InputStatusOverlay status={{ ...inputStatus,
+          keyboardMapped: uiSettings.gamepadStickKeys !== "off" || Object.keys(uiSettings.gamepadKeyBindings).length > 0,
+        }} />}
         {workerStatus === "ready" && showTouchHud && (
           <TouchHud onHostAction={handleHostAction} />
         )}

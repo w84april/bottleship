@@ -116,6 +116,7 @@ export function stepUploadLatch(prev: UploadLatchState, obs: {
 /** The anchors BinkWait paces against. */
 export interface BinkPacingState {
     audioBaselineMs: number;
+    audioBaselineFrame: number;
     frameDecodeCount: number;
     lastPlayCursor: number;
     audioWrapCount: number;
@@ -124,7 +125,7 @@ export interface BinkPacingState {
 
 /** Where BinkWait expects the audio clock to be before frame `frameDecodeCount` may run. */
 export function binkWaitTargetMs(s: BinkPacingState, msPerFrame: number): number {
-    return s.audioBaselineMs + s.frameDecodeCount * msPerFrame;
+    return s.audioBaselineMs + (s.frameDecodeCount - s.audioBaselineFrame) * msPerFrame;
 }
 
 /**
@@ -138,6 +139,7 @@ export function binkWaitTargetMs(s: BinkPacingState, msPerFrame: number): number
  */
 export function rebaseBinkPacing(s: BinkPacingState): void {
     s.audioBaselineMs = -1;   // re-sampled by the next decode with active audio
+    s.audioBaselineFrame = 0;
     s.frameDecodeCount = 0;
     s.lastPlayCursor = 0;
     s.audioWrapCount = 0;
@@ -385,6 +387,7 @@ interface BinkSession {
     lastPlayCursor:  number;
     audioWrapCount:  number;
     audioBaselineMs: number;   // -1 = not set
+    audioBaselineFrame: number;
     frameDecodeCount: number;
     destPtr: number;
     destPitch: number;
@@ -806,7 +809,13 @@ export class BinkW32 implements IModule {
         // Set audio baseline on first frame with active audio
         if (s.audioBaselineMs < 0 && s.audioCtrl) {
             const t = this._getAudioTimeMs(s);
-            if (t >= 0) s.audioBaselineMs = t;
+            // Preroll has already decoded frames before the consumer starts. Anchor
+            // THIS frame to the live clock, otherwise Wait asks the ring to play
+            // beyond its buffered data and repeatedly falls back to wall time.
+            if (t >= 0) {
+                s.audioBaselineMs = t;
+                s.audioBaselineFrame = s.frameDecodeCount;
+            }
         }
 
         const L = this.layout;
@@ -1005,7 +1014,7 @@ export class BinkW32 implements IModule {
             width, height, frameCount: frames, fps,
             lastFrameMs: 0, paused: false, loggedCopy: false, eof: true,
             audioCtrl: null, lastPlayCursor: 0,
-            audioWrapCount: 0, audioBaselineMs: -1,
+            audioWrapCount: 0, audioBaselineMs: -1, audioBaselineFrame: 0,
             frameDecodeCount: 0,
             destPtr: 0, destPitch: 0, destHeight: 0, destX: 0, destY: 0, destBpp: 0,
             explicitDdrawSurface: null, explicitGlideSurfacePtr: 0,
@@ -1218,14 +1227,19 @@ export class BinkW32 implements IModule {
             return 0;
         };
 
-        // BinkPause — track pause state
+        // Pause both sides of the stream; leaving the consumer running drains the
+        // queue while decoding is paused and makes resume skip ahead to catch up.
         this.exports["_BinkPause@8"] = (_ctx, _mem, args) => {
             const bink = args[0];
             const pause = args[1];
             const s = this.sessions.get(bink);
-            if (s) s.paused = !!pause;
+            if (s && s.paused !== !!pause) {
+                s.paused = !!pause;
+                videoEngine.setAudioPaused(s.engineHandle, s.paused);
+                s.lastFrameMs = performance.now();
+            }
             console.log(`[BINK] BinkPause(bink=0x${bink.toString(16)}, pause=${pause})`);
-            return 0;
+            return s ? pause : 0;
         };
 
         // BinkSetSoundOnOff — no-op
@@ -1414,7 +1428,7 @@ export class BinkW32 implements IModule {
                     frameCount: info.frameCount, fps: info.fps,
                     lastFrameMs: 0, paused: false, loggedCopy: false, eof: false,
                     audioCtrl: null, lastPlayCursor: 0,
-                    audioWrapCount: 0, audioBaselineMs: -1,
+                    audioWrapCount: 0, audioBaselineMs: -1, audioBaselineFrame: 0,
                     frameDecodeCount: 0,
                     destPtr: 0,
                     destPitch: 0,
@@ -1859,7 +1873,8 @@ export class BinkW32 implements IModule {
         this.exports["_BinkWait@4"] = (_ctx, _mem, args) => {
             const bink = args[0];
             const s = this.sessions.get(bink);
-            if (!s || s.paused) return 0;
+            if (!s) return 0;
+            if (s.paused) return 1;
             // A FINISHED stream still answers the frame clock. Decoder loops are written
             // as `while (BinkWait(h) == 0) { DoFrame; NextFrame; … }` and only that
             // "not ready" lets the loop return control to the movie controller (THUG2's
@@ -1880,15 +1895,13 @@ export class BinkW32 implements IModule {
 
             const msPerFrame = 1000 / s.fps;
 
-            // Anchor to the audio baseline and decoded-frame count; a bounded wall-clock
-            // fallback prevents a stalled audio clock from blocking playback.
+            // Once playback starts, the consumer owns the clock. A browser suspension
+            // must hold decoding too: wall-clock fallback fills both PCM queues and
+            // eventually drops music while the listener's position is stationary.
             if (s.audioBaselineMs >= 0 && s.audioCtrl) {
                 const targetAudioMs = binkWaitTargetMs(s, msPerFrame);
                 const audioMs = this._getAudioTimeMs(s);
-                if (audioMs >= 0 && audioMs < targetAudioMs) {
-                    const wallElapsed = performance.now() - s.lastFrameMs;
-                    if (wallElapsed < msPerFrame * 3) return 1;
-                }
+                if (audioMs >= 0 && audioMs < targetAudioMs) return 1;
                 return 0; // ready
             }
 

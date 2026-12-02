@@ -25,13 +25,14 @@ export type SourceId =
     | "hw-mouse"
     | "hw-key"
     | "hw-pad"
+    | "mapped-pad"
     | "touch"
     | "widget"
     | "osk"
     | "replay";
 
 const SOURCE_IDS: readonly SourceId[] = [
-    "hw-mouse", "hw-key", "hw-pad", "touch", "widget", "osk", "replay",
+    "hw-mouse", "hw-key", "hw-pad", "mapped-pad", "touch", "widget", "osk", "replay",
 ];
 
 export interface PadState {

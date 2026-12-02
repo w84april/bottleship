@@ -57,6 +57,7 @@ GOG extraction does not establish gameplay coverage for that installer edition.
 | Worms: Armageddon | playable | ✓ |
 | Discworld Noir | playable | |
 | Tony Hawk's Pro Skater 2 (demo) | playable | |
+| [Tony Hawk's Underground 2 (PC)](thug2.md) | boots; training gameplay and save/reload verified | |
 | Tomb Raider II | playable | ✓ |
 | The Elder Scrolls III: Morrowind | playable | ✓ |
 | Nuclear Titbit (Ядерный Титбит) | playable | |
